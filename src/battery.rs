@@ -31,7 +31,8 @@ impl Device {
 #[derive(Debug, Clone, PartialEq)]
 pub struct Battery {
     pub device: Device,
-    pub percentage: f64,
+    /// `None` while the level is unknown, e.g. a voltage-only device on its charger.
+    pub percentage: Option<f64>,
     pub state: State,
     /// Freedesktop icon name for this level and state, empty when the backend has none.
     pub icon_name: String,
@@ -59,8 +60,16 @@ impl fmt::Display for State {
 impl Battery {
     pub fn label(&self, device_count: usize) -> String {
         match device_count > FULL_LABEL_MAX {
-            true => format!("{:.0}%", self.percentage),
-            false => format!("{} {:.0}%", self.device.short_name(), self.percentage),
+            true => self.level(),
+            false => format!("{} {}", self.device.short_name(), self.level()),
+        }
+    }
+
+    /// The percentage, else the state that hides it.
+    fn level(&self) -> String {
+        match self.percentage {
+            Some(it) => format!("{it:.0}%"),
+            None => self.state.to_string(),
         }
     }
 }
@@ -81,7 +90,7 @@ fn label_shows_names_up_to_four_devices() {
             model: model.into(),
             serial: None,
         },
-        percentage,
+        percentage: Some(percentage),
         state: State::Discharging,
         icon_name: String::new(),
     };
@@ -94,6 +103,12 @@ fn label_shows_names_up_to_four_devices() {
     assert_eq!(label(&four), "Pad 0%  │  Pad 1%  │  Pad 2%  │  Pad 3%");
     let five = [10.0, 20.0, 30.0, 40.0, 50.0].map(|it| battery("Pad", it));
     assert_eq!(label(&five), "10%  │  20%  │  30%  │  40%  │  50%");
+    let charging = Battery {
+        percentage: None,
+        state: State::Charging,
+        ..battery("Logitech G502", 0.0)
+    };
+    assert_eq!(label(&[charging]), "G502 charging");
 }
 
 /// One menu row, e.g. `G502: 12% (discharging)`.
@@ -104,5 +119,8 @@ pub fn line(battery: &Battery) -> String {
         state,
         icon_name: _,
     } = battery;
-    format!("{}: {percentage:.0}% ({state})", device.short_name())
+    match percentage {
+        Some(it) => format!("{}: {it:.0}% ({state})", device.short_name()),
+        None => format!("{}: {state}, level unknown", device.short_name()),
+    }
 }

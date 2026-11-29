@@ -36,7 +36,7 @@ const UNIFIED_BATTERY: u16 = 0x1004;
 /// Reply payload after the four header bytes, zero-padded.
 type Params = [u8; 16];
 
-type Parse = fn(Params) -> (f64, State);
+type Parse = fn(Params) -> (Option<f64>, State);
 
 /// Battery features in order of preference: id, function, parser.
 const BATTERY_FEATURES: [(u16, u8, Parse); 3] = [
@@ -168,7 +168,7 @@ fn charging(status: u8) -> State {
 }
 
 /// Feature 0x1004 `getStatus`.
-fn unified(params: Params) -> (f64, State) {
+fn unified(params: Params) -> (Option<f64>, State) {
     let [charge, level, status, ..] = params;
     // Without a state of charge, the level flags give Solaar's approximation.
     let percentage = match (charge, level) {
@@ -179,17 +179,18 @@ fn unified(params: Params) -> (f64, State) {
         (0, _) => 0,
         (it, _) => it,
     };
-    (f64::from(percentage), charging(status))
+    (Some(f64::from(percentage)), charging(status))
 }
 
 /// Feature 0x1000 `getBatteryLevelStatus`.
-fn battery_status(params: Params) -> (f64, State) {
+fn battery_status(params: Params) -> (Option<f64>, State) {
     let [level, _next, status, ..] = params;
-    (f64::from(level), charging(status))
+    (Some(f64::from(level)), charging(status))
 }
 
 /// Feature 0x1001 `getBatteryVoltage`.
-fn voltage(params: Params) -> (f64, State) {
+/// The level is unknown while charging: the charger holds the cell near 4.2 V.
+fn voltage(params: Params) -> (Option<f64>, State) {
     let [high, low, flags, ..] = params;
     let state = match (flags & 0x80 != 0, flags & 0x03) {
         (false, _) => State::Discharging,
@@ -197,7 +198,11 @@ fn voltage(params: Params) -> (f64, State) {
         (true, _) => State::Charging,
     };
     let millivolts = u16::from_be_bytes([high, low]);
-    (f64::from(voltage_percentage(millivolts)), state)
+    let percentage = match state {
+        State::Charging => None,
+        _ => Some(f64::from(voltage_percentage(millivolts))),
+    };
+    (percentage, state)
 }
 
 #[test]
@@ -207,19 +212,29 @@ fn battery_replies() {
         it[..bytes.len()].copy_from_slice(bytes);
         it
     };
-    assert_eq!(unified(params(&[37, 4, 0])), (37.0, State::Discharging));
-    assert_eq!(unified(params(&[0, 2, 1])), (20.0, State::Charging));
-    assert_eq!(battery_status(params(&[50, 20, 3])), (50.0, State::Full));
+    assert_eq!(
+        unified(params(&[37, 4, 0])),
+        (Some(37.0), State::Discharging)
+    );
+    assert_eq!(unified(params(&[0, 2, 1])), (Some(20.0), State::Charging));
+    assert_eq!(
+        battery_status(params(&[50, 20, 3])),
+        (Some(50.0), State::Full)
+    );
     // 3811 mV, discharging.
     assert_eq!(
         voltage(params(&[0x0e, 0xe3, 0x00])),
-        (50.0, State::Discharging)
+        (Some(50.0), State::Discharging)
+    );
+    // 4219 mV on the cable, as a G502 reports.
+    assert_eq!(
+        voltage(params(&[0x10, 0x7b, 0x80])),
+        (None, State::Charging)
     );
     assert_eq!(
-        voltage(params(&[0x0e, 0xe3, 0x80])),
-        (50.0, State::Charging)
+        voltage(params(&[0x0e, 0xe3, 0x81])),
+        (Some(50.0), State::Full)
     );
-    assert_eq!(voltage(params(&[0x0e, 0xe3, 0x81])), (50.0, State::Full));
 }
 
 /// Li-ion discharge curve from Solaar, in millivolts and percent.
@@ -287,7 +302,7 @@ fn models() {
 
 pub struct PairedDevice {
     pub device: Device,
-    pub reading: Option<(f64, State)>,
+    pub reading: Option<(Option<f64>, State)>,
 }
 
 impl PairedDevice {
@@ -361,7 +376,10 @@ async fn paired_device(
     }))
 }
 
-async fn reading(io: &mut DeviceReaderWriter, device: u8) -> HidResult<Option<(f64, State)>> {
+async fn reading(
+    io: &mut DeviceReaderWriter,
+    device: u8,
+) -> HidResult<Option<(Option<f64>, State)>> {
     for (id, function, parse) in BATTERY_FEATURES {
         if let Some(index) = feature(io, device, id).await?
             && let Some(params) =
