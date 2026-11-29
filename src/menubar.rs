@@ -102,7 +102,10 @@ fn battery_icon(battery: &Battery) -> Option<Retained<NSAttributedString>> {
         return None;
     }
     let charging = battery.state == State::Charging;
-    let symbol = match (charging, battery.percentage.map(|it| it.round() as u8)) {
+    let symbol = match (
+        charging,
+        battery.level.percentage().map(|it| it.round() as u8),
+    ) {
         (true, _) | (_, None) => "battery.100.bolt",
         (_, Some(0..=12)) => "battery.0",
         (_, Some(13..=37)) => "battery.25",

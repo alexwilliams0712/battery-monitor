@@ -65,7 +65,7 @@ fn switching_the_cable_changes_only_the_device_icons() {
             model: name.into(),
             serial: None,
         },
-        percentage: Some(65.0),
+        level: crate::battery::Level::Exact(65.0),
         state: State::Discharging,
         icon_name: "battery-good-symbolic".into(),
     });

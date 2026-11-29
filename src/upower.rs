@@ -1,5 +1,5 @@
 use crate::{
-    battery::{self, Battery, State},
+    battery::{self, Battery, Level, State},
     hidpp::PairedDevice,
 };
 use futures_lite::{Stream, StreamExt as _};
@@ -86,7 +86,7 @@ pub async fn peripherals(conn: &Connection) -> zbus::Result<Vec<Battery>> {
                 model: device.model().await?,
                 serial: unit_serial(&device.serial().await.unwrap_or_default()),
             },
-            percentage: Some(device.percentage().await?),
+            level: Level::Exact(device.percentage().await?),
             state: device.state().await?.into(),
             icon_name: device.icon_name().await?,
         });
@@ -145,16 +145,18 @@ pub fn merge(mut upower: Vec<Battery>, hidpp: &[PairedDevice]) -> Vec<Battery> {
             let mut reading = upower.swap_remove(ix);
             prefer_short_name(&mut reading.device, &paired.device);
             // The kernel reads a voltage-only device as full on its charger.
-            if let Some((None, state)) = paired.reading {
-                reading.percentage = None;
+            if let Some((level, state)) = paired.reading
+                && !matches!(level, Level::Exact(_))
+            {
+                reading.level = level;
                 reading.state = state;
-                reading.icon_name = icon_name(None, state);
+                reading.icon_name = icon_name(level, state);
             }
             out.push(reading);
             continue;
         }
         if let Some(mut reading) = paired.battery() {
-            reading.icon_name = icon_name(reading.percentage, reading.state);
+            reading.icon_name = icon_name(reading.level, reading.state);
             out.push(reading);
         }
     }
@@ -164,13 +166,13 @@ pub fn merge(mut upower: Vec<Battery>, hidpp: &[PairedDevice]) -> Vec<Battery> {
 }
 
 /// The icon UPower would give this level, e.g. `battery-level-30-charging-symbolic`.
-fn icon_name(percentage: Option<f64>, state: State) -> String {
+fn icon_name(level: Level, state: State) -> String {
     let suffix = match state {
         State::Charging => "-charging",
         State::Full => "-charged",
         State::Unknown | State::Discharging => "",
     };
-    match percentage {
+    match level.percentage() {
         Some(it) => format!(
             "battery-level-{:.0}{suffix}-symbolic",
             (it / 10.0).round() * 10.0
@@ -187,7 +189,7 @@ fn merge_prefers_upower() {
             model: model.into(),
             serial: None,
         },
-        percentage: Some(percentage),
+        level: Level::Exact(percentage),
         state: State::Discharging,
         icon_name: String::new(),
     };
@@ -199,34 +201,36 @@ fn merge_prefers_upower() {
     let merged = merge(
         vec![battery("Logitech G502", 10.0), on_charger],
         &[
-            ("Logitech G915 TKL", Some(93.0), State::Discharging),
-            ("Logitech G502", Some(50.0), State::Discharging),
-            ("Logitech G903", None, State::Charging),
+            ("Logitech G915 TKL", Level::Exact(93.0), State::Discharging),
+            ("Logitech G502", Level::Exact(50.0), State::Discharging),
+            ("Logitech G903", Level::AtLeast(35.0), State::Charging),
         ]
-        .map(|(model, percentage, state)| PairedDevice {
+        .map(|(model, level, state)| PairedDevice {
             device: battery::Device {
                 model: model.into(),
                 serial: None,
             },
-            reading: Some((percentage, state)),
+            reading: Some((level, state)),
         }),
     );
     let got: Vec<_> = merged
         .iter()
-        .map(|it| {
-            (
-                it.device.model.as_str(),
-                it.percentage,
-                it.icon_name.as_str(),
-            )
-        })
+        .map(|it| (it.device.model.as_str(), it.level, it.icon_name.as_str()))
         .collect();
     assert_eq!(
         got,
         [
-            ("Logitech G502", Some(10.0), ""),
-            ("Logitech G903", None, "battery-good-charging-symbolic"),
-            ("Logitech G915 TKL", Some(93.0), "battery-level-90-symbolic"),
+            ("Logitech G502", Level::Exact(10.0), ""),
+            (
+                "Logitech G903",
+                Level::AtLeast(35.0),
+                "battery-level-40-charging-symbolic"
+            ),
+            (
+                "Logitech G915 TKL",
+                Level::Exact(93.0),
+                "battery-level-90-symbolic"
+            ),
         ]
     );
 }
@@ -240,7 +244,7 @@ fn wired_and_wireless_readings_share_a_unit_serial() {
             model: "G915 TKL LIGHTSPEED Wireless RGB Mechanical Gaming Keyboard".into(),
             serial,
         },
-        percentage: Some(63.0),
+        level: Level::Exact(63.0),
         state: State::Charging,
         icon_name: "battery-full-charging-symbolic".into(),
     };
@@ -254,11 +258,11 @@ fn wired_and_wireless_readings_share_a_unit_serial() {
     };
     let wireless = Battery {
         device: keyboard.clone(),
-        percentage: Some(60.0),
+        level: Level::Exact(60.0),
         state: State::Discharging,
         icon_name: String::new(),
     };
-    for reading in [None, Some((Some(60.0), State::Discharging))] {
+    for reading in [None, Some((Level::Exact(60.0), State::Discharging))] {
         let paired = [
             PairedDevice {
                 device: keyboard.clone(),
@@ -266,7 +270,7 @@ fn wired_and_wireless_readings_share_a_unit_serial() {
             },
             PairedDevice {
                 device: other.clone(),
-                reading: Some((Some(25.0), State::Discharging)),
+                reading: Some((Level::Exact(25.0), State::Discharging)),
             },
         ];
         for upower in [vec![wired.clone()], vec![wireless.clone(), wired.clone()]] {
