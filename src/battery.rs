@@ -31,10 +31,54 @@ impl Device {
 #[derive(Debug, Clone, PartialEq)]
 pub struct Battery {
     pub device: Device,
-    pub percentage: f64,
+    pub level: Level,
     pub state: State,
     /// Freedesktop icon name for this level and state, empty when the backend has none.
     pub icon_name: String,
+}
+
+/// Voltage-only devices hide their level while charging,
+/// because the charger holds the cell near 4.2 V.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Level {
+    Exact(f64),
+    /// The last reading before charging began.
+    AtLeast(f64),
+    Unknown,
+}
+
+impl Level {
+    pub fn percentage(self) -> Option<f64> {
+        match self {
+            Self::Exact(it) | Self::AtLeast(it) => Some(it),
+            Self::Unknown => None,
+        }
+    }
+
+    /// An unknown level is at least the `previous` one, as batteries only gain charge on a charger.
+    pub fn or_at_least(self, previous: Option<Self>) -> Self {
+        match (self, previous.and_then(Self::percentage)) {
+            (Self::Unknown, Some(it)) => Self::AtLeast(it),
+            _ => self,
+        }
+    }
+}
+
+#[test]
+fn charging_keeps_the_last_level_as_a_floor() {
+    assert_eq!(
+        Level::Unknown.or_at_least(Some(Level::Exact(35.0))),
+        Level::AtLeast(35.0)
+    );
+    assert_eq!(
+        Level::Unknown.or_at_least(Some(Level::AtLeast(35.0))),
+        Level::AtLeast(35.0)
+    );
+    assert_eq!(Level::Unknown.or_at_least(None), Level::Unknown);
+    assert_eq!(
+        Level::Exact(80.0).or_at_least(Some(Level::Exact(35.0))),
+        Level::Exact(80.0)
+    );
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -59,8 +103,17 @@ impl fmt::Display for State {
 impl Battery {
     pub fn label(&self, device_count: usize) -> String {
         match device_count > FULL_LABEL_MAX {
-            true => format!("{:.0}%", self.percentage),
-            false => format!("{} {:.0}%", self.device.short_name(), self.percentage),
+            true => self.level(),
+            false => format!("{} {}", self.device.short_name(), self.level()),
+        }
+    }
+
+    /// The level, else the state that hides it.
+    fn level(&self) -> String {
+        match self.level {
+            Level::Exact(it) => format!("{it:.0}%"),
+            Level::AtLeast(it) => format!("≥{it:.0}%"),
+            Level::Unknown => self.state.to_string(),
         }
     }
 }
@@ -81,7 +134,7 @@ fn label_shows_names_up_to_four_devices() {
             model: model.into(),
             serial: None,
         },
-        percentage,
+        level: Level::Exact(percentage),
         state: State::Discharging,
         icon_name: String::new(),
     };
@@ -94,15 +147,27 @@ fn label_shows_names_up_to_four_devices() {
     assert_eq!(label(&four), "Pad 0%  │  Pad 1%  │  Pad 2%  │  Pad 3%");
     let five = [10.0, 20.0, 30.0, 40.0, 50.0].map(|it| battery("Pad", it));
     assert_eq!(label(&five), "10%  │  20%  │  30%  │  40%  │  50%");
+    let charging = |level| Battery {
+        level,
+        state: State::Charging,
+        ..battery("Logitech G502", 0.0)
+    };
+    assert_eq!(label(&[charging(Level::AtLeast(35.0))]), "G502 ≥35%");
+    assert_eq!(label(&[charging(Level::Unknown)]), "G502 charging");
 }
 
 /// One menu row, e.g. `G502: 12% (discharging)`.
 pub fn line(battery: &Battery) -> String {
     let Battery {
         device,
-        percentage,
+        level,
         state,
         icon_name: _,
     } = battery;
-    format!("{}: {percentage:.0}% ({state})", device.short_name())
+    let name = device.short_name();
+    match level {
+        Level::Exact(it) => format!("{name}: {it:.0}% ({state})"),
+        Level::AtLeast(it) => format!("{name}: at least {it:.0}% ({state})"),
+        Level::Unknown => format!("{name}: {state}, level unknown"),
+    }
 }
