@@ -30,16 +30,24 @@ struct Item {
 }
 
 impl Item {
-    fn for_slot(slot: usize, batteries: &[Battery]) -> Self {
-        // Ubuntu inserts new indicators on the left. Slot zero stays on the right.
-        let battery = batteries.iter().rev().nth(slot);
-        let mut label = battery
-            .map(|it| it.label(batteries.len()))
-            .unwrap_or_default();
-        if slot > 0 {
-            label.push_str(DIVIDER.trim_end());
-        }
-        let icon = match battery {
+    fn new(batteries: &[Battery]) -> Self {
+        let label = batteries
+            .iter()
+            .map(|it| {
+                let label = it.label(batteries.len());
+                match it.state == State::Charging {
+                    true => format!("⚡{label}"),
+                    false => label,
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(DIVIDER);
+        // One icon stands for every device, so it tracks the emptiest.
+        let level = |it: &Battery| it.level.percentage().unwrap_or(f64::INFINITY);
+        let lowest = batteries
+            .iter()
+            .min_by(|a, b| level(a).total_cmp(&level(b)));
+        let icon = match lowest {
             Some(it) if it.state == State::Charging && !it.icon_name.contains("-charging") => {
                 "battery-good-charging-symbolic"
             }
@@ -47,43 +55,36 @@ impl Item {
             _ => "battery-missing-symbolic",
         };
         Self {
-            id: format!("{}-{}", env!("CARGO_PKG_NAME"), slot + 1),
+            id: env!("CARGO_PKG_NAME").into(),
             label,
             icon: icon.into(),
-            description: battery
-                .map(line)
-                .unwrap_or_else(|| "Device batteries".into()),
+            description: match batteries.is_empty() {
+                true => "Device batteries".into(),
+                false => batteries.iter().map(line).collect::<Vec<_>>().join(", "),
+            },
         }
     }
 }
 
 #[test]
-fn switching_the_cable_changes_only_the_device_icons() {
-    use crate::battery::Device;
-    let devices = ["G502", "G915 TKL"].map(|name| Battery {
+fn one_indicator_marks_each_charging_device() {
+    use crate::battery::{Device, Level};
+    let battery = |name: &str, percentage, state| Battery {
         device: Device {
             model: name.into(),
             serial: None,
         },
-        level: crate::battery::Level::Exact(65.0),
-        state: State::Discharging,
-        icon_name: "battery-good-symbolic".into(),
-    });
-    for charging in [[true, false], [false, true], [true, true], [false, false]] {
-        let mut readings = devices.clone();
-        for (device, charges) in readings.iter_mut().zip(charging) {
-            if charges {
-                device.state = State::Charging;
-                device.icon_name = "battery-good-charging-symbolic".into();
-            }
-        }
-        let entries = [Item::for_slot(1, &readings), Item::for_slot(0, &readings)];
-        assert_eq!(
-            [&*entries[0].label, &*entries[1].label],
-            ["G502 65%  │", "G915 TKL 65%"]
-        );
-        assert_eq!(entries.map(|it| it.icon.contains("-charging")), charging);
-    }
+        level: Level::Exact(percentage),
+        state,
+        icon_name: format!("battery-{name}-symbolic"),
+    };
+    let item = Item::new(&[
+        battery("G502", 79.0, State::Charging),
+        battery("G915", 30.0, State::Discharging),
+    ]);
+    assert_eq!(item.label, "⚡G502 79%  │  G915 30%");
+    assert_eq!(item.icon, "battery-G915-symbolic");
+    assert_eq!(Item::new(&[]).icon, "battery-missing-symbolic");
 }
 
 #[interface(name = "org.kde.StatusNotifierItem")]
@@ -311,17 +312,17 @@ impl Menu {
     ) -> zbus::Result<()>;
 }
 
-/// Each native indicator has its own icon and label, and opens the same device list.
+/// One indicator with every device in its label, and the device list as its menu.
 pub struct Tray {
-    slots: Vec<Connection>,
+    conn: Connection,
     displayed: Option<Arc<[Battery]>>,
 }
 
 impl Tray {
     pub async fn new(session: &Connection) -> zbus::Result<Self> {
-        register(session, 0, &[]).await?;
+        register(session).await?;
         Ok(Self {
-            slots: vec![session.clone()],
+            conn: session.clone(),
             displayed: None,
         })
     }
@@ -332,44 +333,30 @@ impl Tray {
         }
         self.displayed = None;
         let batteries: Arc<[Battery]> = batteries.into();
-        let count = batteries.len().max(1);
-        while self.slots.len() < count {
-            let conn = Connection::session().await?;
-            register(&conn, self.slots.len(), &batteries).await?;
-            self.slots.push(conn);
-        }
-        for conn in self.slots.drain(count..) {
-            conn.close().await?;
-        }
-        for (slot, conn) in self.slots.iter().enumerate() {
-            let server = conn.object_server();
-            let item = server.interface::<_, Item>(ITEM_PATH).await?;
-            let entry = Item::for_slot(slot, &batteries);
-            let emitter = item.signal_emitter();
-            let label = entry.label.clone();
-            *item.get_mut().await = entry;
-            Item::new_icon(emitter).await?;
-            Item::new_label(emitter, &label, "").await?;
-            Item::new_title(emitter).await?;
+        let server = self.conn.object_server();
+        let item = server.interface::<_, Item>(ITEM_PATH).await?;
+        let entry = Item::new(&batteries);
+        let emitter = item.signal_emitter();
+        let label = entry.label.clone();
+        *item.get_mut().await = entry;
+        Item::new_icon(emitter).await?;
+        Item::new_label(emitter, &label, "").await?;
+        Item::new_title(emitter).await?;
 
-            let menu = server.interface::<_, Menu>(MENU_PATH).await?;
-            let revision = {
-                let mut it = menu.get_mut().await;
-                it.batteries = Arc::clone(&batteries);
-                it.revision += 1;
-                it.revision
-            };
-            Menu::layout_updated(menu.signal_emitter(), revision, ROOT_ID).await?;
-        }
+        let menu = server.interface::<_, Menu>(MENU_PATH).await?;
+        let revision = {
+            let mut it = menu.get_mut().await;
+            it.batteries = Arc::clone(&batteries);
+            it.revision += 1;
+            it.revision
+        };
+        Menu::layout_updated(menu.signal_emitter(), revision, ROOT_ID).await?;
         self.displayed = Some(batteries);
         Ok(())
     }
 
     pub async fn register_with_host(&self) -> zbus::Result<()> {
-        for (slot, conn) in self.slots.iter().enumerate() {
-            register_with_host(conn, slot).await?;
-        }
-        Ok(())
+        register_with_host(&self.conn).await
     }
 }
 
@@ -381,27 +368,21 @@ pub async fn host_changes(conn: &Connection) -> zbus::Result<zbus::proxy::OwnerC
         .await
 }
 
-fn service_name(slot: usize) -> String {
-    format!(
-        "org.kde.StatusNotifierItem-{}-{}",
-        std::process::id(),
-        slot + 1
-    )
+fn service_name() -> String {
+    format!("org.kde.StatusNotifierItem-{}-1", std::process::id())
 }
 
-async fn register_with_host(conn: &Connection, slot: usize) -> zbus::Result<()> {
+async fn register_with_host(conn: &Connection) -> zbus::Result<()> {
     WatcherProxy::new(conn)
         .await?
-        .register_status_notifier_item(&service_name(slot))
+        .register_status_notifier_item(&service_name())
         .await
 }
 
-async fn register(conn: &Connection, slot: usize, batteries: &[Battery]) -> zbus::Result<()> {
+async fn register(conn: &Connection) -> zbus::Result<()> {
     let server = conn.object_server();
-    server
-        .at(ITEM_PATH, Item::for_slot(slot, batteries))
-        .await?;
+    server.at(ITEM_PATH, Item::new(&[])).await?;
     server.at(MENU_PATH, Menu::default()).await?;
-    conn.request_name(service_name(slot)).await?;
-    register_with_host(conn, slot).await
+    conn.request_name(service_name()).await?;
+    register_with_host(conn).await
 }
