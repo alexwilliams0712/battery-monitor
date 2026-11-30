@@ -1,9 +1,10 @@
 # battery-monitor
 
 Shows wireless peripheral battery levels in the Ubuntu top bar or macOS menu bar.
-Each device has its own small battery icon. A green battery with a lightning bolt
-shows which device is charging. Devices stay in name order, separated by a pipe,
-e.g. `G502 12%  │  G915 TKL 37%`. With more than four devices the bar drops the names.
+All devices share one indicator, in name order and separated by a pipe,
+e.g. `⚡G502 12%  │  G915 TKL 37%`. A lightning bolt marks a charging device.
+On Ubuntu the battery icon follows the emptiest device; on macOS each device has its own icon.
+With more than four devices the bar drops the names.
 Click it to see each device with its charging state.
 
 ## Ubuntu
